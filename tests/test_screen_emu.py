@@ -301,7 +301,7 @@ mu = start(title, speed=40); set_ticks(mu, 1000); ui(mu); set_ticks(mu, 1040); u
 w0 = words(mu, 0); w1 = words(mu, 1)
 check("diag part 0: ticks / frames / ui_calls / page / idle", w0[0] == 1080 and w0[7] == 3 and w0[6] == 3 and (w0[10] & 0xFF) == 1 and ((w0[10] >> 8) & 0xFF) == 1, w0[:11])
 check("diag part 1: drawn counter equals frames", w1[0] == 3, w1[:8])
-mu.mem_write(PAGE_ADDR, b""); ui(mu); w1 = words(mu, 1)
+mu.mem_write(PAGE_ADDR, b"\2"); ui(mu); w1 = words(mu, 1)
 check("diag part 1: counts why frames were skipped (other page)", w1[3] == 1, w1[:8])
 check("diag refused before first use", cmd(mk({IDLE: [1]}), 4, 0x98, 0) == 0)
 
