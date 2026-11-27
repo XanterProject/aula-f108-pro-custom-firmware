@@ -1,6 +1,6 @@
 # Rollback and recovery plan (read before EVERY flash)
 
-Status: written 2026-11-27, before any custom build exists. Nothing has been flashed by this project yet.
+Status: written 2026-11-27 before the first flash; since then the rollback was proven on hardware (FLASH_LOG #1) and builds #2-#5 were flashed with this plan.
 
 ## What the keyboard runs now
 

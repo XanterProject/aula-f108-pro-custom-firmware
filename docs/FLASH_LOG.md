@@ -158,3 +158,7 @@ The arrow zone LEDs (76, 77, 78, 79, 83) take the channels in G,R,B order: Muji'
 `put(led, g, r, b)`), but the direct-RGB path (`rx_handler` -> `put()`) stores the packet's R,G,B as is. So a host must swap R and G for
 those five LEDs (or the firmware could do it in rx_handler later). Not related to our changes (custom.c is upstream, unchanged); found
 from the code after the user saw red instead of green, not re-tested on hardware.
+- Extra check on #5 (2026-11-28): music overlay on the clock page (04 95/97 title of 50 chars, 04 94 keep-alive every second with
+  the bar growing 0..240, then hide): 346 title frames in ~11 s (~30 fps), tps 1976, hidden cleanly; the user saw a smooth scroll,
+  the growing bar, and an intact clock page after hiding. Also: the README build steps reproduce the flashed updater exactly
+  (exe SHA-256 845c616e...).
