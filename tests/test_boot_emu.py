@@ -18,7 +18,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from emu_muji import Emu  # noqa: E402
 from lcd_muji import LCD, Blit, ExtFlash  # noqa: E402
-from unicorn import UC_HOOK_CODE  # noqa: E402
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE  # noqa: E402
 from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_R0  # noqa: E402
 
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -51,6 +51,14 @@ class Board:
         self.e.uc.hook_add(UC_HOOK_CODE, self._loop, begin=0x8FC, end=0x8FC)       # main loop: bl 0x468 each pass
         self.e.uc.hook_add(UC_HOOK_CODE, self._fault, begin=HARDFAULT, end=HARDFAULT)
         self.systick = struct.unpack_from("<I", self.e.image, 15 * 4)[0] & ~1
+        # the LCD model only sees bytes sent through the stock byte routine 0x13974; the screen patch's title and fast path
+        # write SPI0_DR directly, so feed those writes to the model too (commands still go through the stock 0x7808)
+        self.e.uc.hook_add(UC_HOOK_MEM_WRITE, self._spi_dr, begin=0x4001C01C, end=0x4001C01C)
+
+    def _spi_dr(self, uc, acc, addr, size, val, _):
+        pc = uc.reg_read(UC_ARM_REG_PC)
+        if not (0x13974 <= pc <= 0x1398C) and not self.lcd.in_cmd:
+            self.lcd._data(val & 0xFF)
 
     def _loop(self, *a):
         self.loop += 1
@@ -102,6 +110,36 @@ class Board:
         self.wr(FLAGS, [self.rd(FLAGS)[0] | 1])
         self.call(0x41A2)
         return self.rd(PKT, 64)
+
+    def isr(self, payload):
+        """deliver a feature report through the real USB-interrupt hook point 0x1A28 (r4 = USB buffer), like the stock ISR
+        does after storing it; -> ('ours' if it continued at 0x19EA, 'stock' if at 0x1A2C, else None), r1, r2 there"""
+        from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R4, UC_ARM_REG_SP
+        uc = self.e.uc
+        self.wr(PKT, bytes(payload) + bytes(64 - len(payload)))
+        regs = [UC_ARM_REG_R0 + i for i in range(13)] + [UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC]
+        saved = [uc.reg_read(r) for r in regs]
+        uc.reg_write(UC_ARM_REG_SP, (saved[13] - 0x100) & ~7)
+        uc.reg_write(UC_ARM_REG_R4, USB)
+        seen = []
+
+        def stop(u, a, s, _):
+            seen.append((a, u.reg_read(UC_ARM_REG_R1), u.reg_read(UC_ARM_REG_R2)))
+            u.emu_stop()
+        hs = [uc.hook_add(UC_HOOK_CODE, stop, begin=a, end=a) for a in (0x19EA, 0x1A2C)]
+        try:
+            uc.emu_start(0x1A28 | 1, 0x3FFF0, count=2_000_000)
+        except Exception as e:
+            print("isr: %s" % e)
+            self.fault += 1
+        for h in hs:
+            uc.hook_del(h)
+        for r, v in zip(regs, saved):
+            uc.reg_write(r, v)
+        if not seen:
+            return None, 0, 0
+        a, r1, r2 = seen[0]
+        return ("ours" if a == 0x19EA else "stock"), r1, r2
 
     def leds(self, idx):
         return [tuple(struct.unpack("<H", self.rd(p + 2 * i, 2))[0] for p in LED) for i in idx]
@@ -224,9 +262,73 @@ if screen:
               (hex(menu), hex(pat.rd(PAGE)[0]), hex(pat.rd(0x200001FC)[0])))
     check("host page: no fault", pat.fault == 0, pat.fault)
 
+    # --- fast path: 'S','C' packets drawn from the USB interrupt (entry 0x1A28), host page only
+    def fast_counts(b):
+        d = b.feature([4, 0x98, 2])
+        return int.from_bytes(d[8:12], "little"), int.from_bytes(d[12:14], "little"), int.from_bytes(d[14:16], "little")
+
+    def px(b, x, y):
+        fb = b.lcd.fb
+        return fb[(y * 240 + x) * 2] << 8 | fb[(y * 240 + x) * 2 + 1]
+
+    r = pat.feature([4, 0x93])
+    check("fast path: probe advertises it (data[12] bit 1)", r[12] & 2 == 2, r[12])
+    for name, b in (("stock", stock), ("patched", pat)):
+        where, r1, r2 = b.isr([4, 0x05])
+        check("fast path: vendor packet through 0x1A28 still reaches the stock code (%s)" % name,
+              where == "stock" and r1 == FLAGS and r2 == 1, (where, hex(r1), r2))
+    run = [0x10, 0x10, 29] + sum(([0xF8, 0x00] for _ in range(29)), [])
+    c0 = fast_counts(pat)
+    where, _, _ = pat.isr(list(b"SC") + [1] + run)
+    c1 = fast_counts(pat)
+    check("fast path: outside the host page the packet is consumed but dropped (counted)", where == "ours" and c1[1] == c0[1] + 1
+          and c1[0] == c0[0] and px(pat, 16, 16) != 0xF800, (where, c0, c1))
+    host_take(pat)
+    where, _, _ = pat.isr(list(b"SC") + [1] + run)
+    c2 = fast_counts(pat)
+    row = [px(pat, x, 16) for x in range(16, 16 + 29)]
+    check("fast path: pixel run (29 px) drawn from the interrupt", where == "ours" and set(row) == {0xF800} and c2[0] == c1[0] + 1
+          and px(pat, 15, 16) == GREEN and px(pat, 45, 16) == GREEN, (where, set(row), c2))
+    bits = bytearray(53)
+    w_, h_, x_, y_ = 40, 10, 50, 60
+    for k in range(w_ * h_):
+        if (k % w_ + k // w_) % 3 == 0:
+            bits[k >> 3] |= 1 << (k & 7)
+    where, _, _ = pat.isr(list(b"SC") + [2, x_, y_, w_, h_, 0xFF, 0xFF, 0x00, 0x1F] + list(bits))
+    good = all(px(pat, x_ + k % w_, y_ + k // w_) == (0xFFFF if (k % w_ + k // w_) % 3 == 0 else 0x001F) for k in range(w_ * h_))
+    c3 = fast_counts(pat)
+    check("fast path: 1-bit bitmap 40x10 drawn exactly (fg/bg)", where == "ours" and good and c3[0] == c2[0] + 1
+          and px(pat, x_ - 1, y_) == GREEN and px(pat, x_ + w_, y_ + h_ - 1) == GREEN, (where, good, c3))
+    for name, pk in (("run n=30", list(b"SC") + [1, 0, 0, 30]), ("run past x=239", list(b"SC") + [1, 230, 0, 20]),
+                     ("bitmap w*h>424", list(b"SC") + [2, 0, 0, 30, 15]), ("unknown op", list(b"SC") + [7])):
+        before = fast_counts(pat)
+        where, _, _ = pat.isr(pk + [0] * 4)
+        after = fast_counts(pat)
+        check("fast path: malformed (%s) rejected and counted, nothing drawn" % name,
+              where == "ours" and after[2] == before[2] + 1 and after[0] == before[0], (where, before, after))
+    pat.wr(0x200002AC, [0])                                  # a DMA blit still in flight
+    before = fast_counts(pat)
+    pat.isr(list(b"SC") + [1, 0, 100, 1, 0, 0])
+    after = fast_counts(pat)
+    pat.wr(0x200002AC, [1])
+    check("fast path: display busy (DMA) -> dropped, counted", after[1] == before[1] + 1 and px(pat, 0, 100) == GREEN, (before, after))
+    pat.wr(0x20002E00 + 204, [1])                            # S->mdraw: the main loop is drawing
+    pat.isr(list(b"SC") + [1, 0, 101, 1, 0, 0])
+    after2 = fast_counts(pat)
+    pat.wr(0x20002E00 + 204, [0])
+    check("fast path: main loop drawing (mdraw) -> dropped, counted", after2[1] == after[1] + 1 and px(pat, 0, 101) == GREEN,
+          (after, after2))
+    pat.slices(100)
+    check("fast path: no fault, main loop still runs", pat.fault == 0, pat.fault)
+    pat.feature([4, 0x92, 0, 0])
+    pat.slices(400)
+
 if light:
+    # a fresh boot: after the long screen checks the emulated keyboard has idled long enough for the stock lighting to
+    # take over some LEDs (seen on build #4 too), which would make the direct-RGB checks depend on test order
+    lb = boot(PATCHED_P, "patched (fresh boot for the lighting checks)") if screen else pat
     z = [76, 77, 78, 79, 83]
-    zs, zp = stock.leds(z), pat.leds(z)
+    zs, zp = stock.leds(z), lb.leds(z)
     check("lighting: arrow zone differs from stock (battery gradient drawn)", zs != zp, (zs, zp))
     # direct RGB: hand rx_handler a packet the way rx_stub does (r0 = USB buffer 0x20001340, feature report from +0x14)
     pkt = bytearray(64)
@@ -234,18 +336,28 @@ if light:
     pkt[4], pkt[5], pkt[6] = 0, 18, 0
     for i in range(18):
         pkt[8 + 3 * i:11 + 3 * i] = bytes((200, 10 * i, 255 - 10 * i))
-    pat.wr(PKT, bytes(pkt))
-    pat.call(SYMS["rx_handler"], USB)
-    pat.slices(20)
-    got = pat.leds(range(18))
-    check("lighting: direct RGB packet reaches the LED planes", any(g != (0, 0, 0) for g in got) and got[0][0] > 0, got[:4])
-    pat.wr(PAGE, [1])                                        # Muji's ui_test3: home page, let the UI settle, then a knob turn
-    pat.slices(300)
-    pat.slices(50)
-    pat.post(9)
-    pat.slices(400)
-    check("lighting: knob turn on the home screen opens menu page 0x20", pat.rd(PAGE)[0] == 0x20, hex(pat.rd(PAGE)[0]))
-    check("lighting: no fault in menu", pat.fault == 0)
+    lb.wr(PKT, bytes(pkt))
+    lb.call(SYMS["rx_handler"], USB)
+    lb.slices(20)
+    got = lb.leds(range(18))
+    check("lighting: direct RGB packet reaches the LED planes", any(g != (0, 0, 0) for g in got) and got[0][0] > 0,
+          (got[:4], "flag %d stamp %d ticks %d" % (lb.rd(0x200001FA)[0], lb.rd(0x200001FB)[0], struct.unpack("<H", lb.rd(0x200001F8, 2))[0] >> 6 & 0xFF)))
+    pkt[8:11] = bytes((10, 250, 20))                         # the same through the real interrupt entry (merged: fast path first)
+    where, _, _ = lb.isr(bytes(pkt))
+    now = lb.leds(range(3))
+    lb.slices(20)
+    got2 = lb.leds(range(3))
+    # judged right after the packet: in the emulator the stock code clears some planes again within ~20 slices even with
+    # direct mode on (build #4 too; GPIO reads are all zero here). On hardware direct RGB holds (FLASH_LOG #2).
+    check("lighting: direct RGB through 0x1A28 still handled (chain to rx_stub)", where == "ours" and now[0] == (10, 250, 20),
+          (where, "right after", now, "after 20 slices", got2, "flag %d" % lb.rd(0x200001FA)[0]))
+    lb.wr(PAGE, [1])                                        # Muji's ui_test3: home page, let the UI settle, then a knob turn
+    lb.slices(300)
+    lb.slices(50)
+    lb.post(9)
+    lb.slices(400)
+    check("lighting: knob turn on the home screen opens menu page 0x20", lb.rd(PAGE)[0] == 0x20, hex(lb.rd(PAGE)[0]))
+    check("lighting: no fault in menu", lb.fault == 0)
 
 if SHOTS:
     os.makedirs(SHOTS, exist_ok=True)

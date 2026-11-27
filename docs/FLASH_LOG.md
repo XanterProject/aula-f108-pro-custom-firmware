@@ -126,3 +126,35 @@ packet 273 = a `04 91` row); a retry then succeeded and the keyboard state was f
 after the previous GET_FEATURE with no gap. Looks like the "rare 5-second hang" also seen with the stock live-lighting protocol (fixed there by a ~1 ms gap
 after the "ready" reply), not specific to #4, but not proven: compare with a small gap (0.5..1 ms) and on stock/Muji before
 concluding.
+
+## #5 - merged build + screen fast path - FLASHED 2026-11-28, works
+
+- Change (ours): 'S','C' feature reports are handled in the USB interrupt like 'RGBD' (entry 0x1A28 -> `srx_stub` -> `scr_rx`,
+  everything else -> Muji's `rx_stub` -> stock). Drawn only on the host page (04 92 1); otherwise, or while the main loop draws
+  (`mdraw`, set around 04 90 / 04 91) or a DMA blit is in flight, the packet is dropped and counted. Ops: 1 = up to 29 RGB565 pixels
+  of a row; 2 = up to 424 pixels of a rectangle at 1 bit per pixel with fg/bg colours (text, icons). Counters: `04 98 2`. Probe
+  flags 3 (bit1 = fast path). LAYOUT 7. Host tool: `tools/screen_fast.py` (strict command acks with a 1.5 ms gap, fast packets
+  fire-and-forget with a 0.6 ms gap, then compares the firmware counters with what it sent).
+- Image `merged_04826450.bin` (04826450a94f4aaf...), updater `vendor/builds/AULA_F108Pro_MERGED_04826450.exe`, SHA-256
+  `845c616eb89bd05b38c76c0298b7dbc24c98ade68a1b5ea751171f23da4ac86d`. Screen-only `screen_657af541.bin`. Muji still identical.
+- Emulator ALL PASS (merged + screen-only), new checks through the real interrupt entry: vendor packets still reach the stock
+  code (r1 = 0x20000040, r2 = 1), 'SC' outside the host page dropped + counted, 29-px run and a 40x10 1-bit bitmap drawn pixel
+  exact, 4 malformed kinds rejected + counted, DMA busy and mdraw -> dropped, RGBD through 0x1A28 still reaches the LEDs. Test
+  harness: the LCD model now also sees direct SPI0_DR writes; lighting checks run on a fresh boot (long idle in the emulator lets
+  stock code clear some LED planes, also on #4).
+- Result (2026-11-28, flashed by the user, probe flags 3; user watched each labelled test):
+  A. `screen_fast.py text "FAST 1.13"`: 16 fast packets in 0.02 s, firmware drawn 16 / dropped 0 / malformed 0; text complete,
+     clock page back after release.
+  B. `screen_fast.py bench --n 3`: 3 full-colour frames 240x135, 1215 packets each in 0.73 s (0.60 ms per packet = the host gap),
+     USB errors 0, drawn 3645 / dropped 0 / malformed 0; no stripes, holes or shifts (each frame shifted 40 px on purpose). The user
+     sees the frame paint top to bottom: 0.73 s per frame. Faster updates need fewer bytes (1-bit / palette ops, dirty rects).
+  C. Takeover + one knob click: host page left after 2.1 s (= when the user turned it), page 1, mode 0. Then `drgb_test.py zones`
+     5 s through the new chain 0x1A28 -> srx_stub -> rx_stub: 2250 packets, 0 errors, median 0.21 ms, max 0.4 ms (same as pure Muji).
+     Zones as expected except the arrow zone showed RED for green: upstream Muji quirk, see below.
+
+### Upstream Muji quirk: arrow-zone LEDs are G,R,B in direct RGB
+
+The arrow zone LEDs (76, 77, 78, 79, 83) take the channels in G,R,B order: Muji's own zone renderer swaps them (`zput()` calls
+`put(led, g, r, b)`), but the direct-RGB path (`rx_handler` -> `put()`) stores the packet's R,G,B as is. So a host must swap R and G for
+those five LEDs (or the firmware could do it in rx_handler later). Not related to our changes (custom.c is upstream, unchanged); found
+from the code after the user saw red instead of green, not re-tested on hardware.

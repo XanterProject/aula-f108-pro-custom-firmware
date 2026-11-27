@@ -5,7 +5,9 @@
  * linked together with the Fitertom/Muji1412 lighting patch. Reached only via re-targeted BLs. Wire protocol unchanged.
  * Our change: mode 1 switches to an own UI page (HOST_PAGE) where the stock renderer is off, so the clock page's date,
  * battery and HH:MM:SS (drawn with the font routine, not blits) no longer paint over the host picture; mode 0 or a knob
- * turn / press returns to the previous page with a full redraw. The probe reply has data[12] = feature bits (1 = host page).
+ * turn / press returns to the previous page with a full redraw. The probe reply has data[12] = feature bits (1 = host page,
+ * 2 = fast path). Fast path (ours): 'S','C' feature reports are drawn straight from the USB interrupt while the host owns the
+ * screen, like the lighting patch's 'RGBD' packets: no main-loop wait, no reply to poll.
  *
  * New feature-report commands (b0=0x04, b1=cmd); all ack with data[3]==1 on success:
  *   04 90 x0 y0 x1 y1 cH cL     fill rectangle (inclusive), colour RGB565
@@ -20,6 +22,10 @@
  *   04 97 len                   commit title of len chars (restarts the scroll)
  *   04 96 a2 a1 a0              read 56 bytes of internal flash at 24-bit address into data[8..63] (config backup)
  *   04 98 part                  diagnostics: part 0 = overlay state/timing, part 1 = why-no-frame counters
+ *   04 98 2                     fast-path counters: data[8..11] drawn, [12..13] dropped (not host / display busy), [14..15] bad
+ *   'S' 'C' 1 x y n  p0H p0L ...     FAST: n<=29 RGB565 pixels along row y from x (USB interrupt, no reply; host page only)
+ *   'S' 'C' 2 x y w h fgH fgL bgH bgL bits...  FAST: w*h<=424 pixel rectangle, 1 bit per pixel (1 = fg), row-major, bit 0 of
+ *                               each byte first; rows continue in the next packet with a new y (text, icons, monochrome images)
  *   04 99 show ttl p5 pw s5[4] sw[4]  usage rings (clock page): replaces the left status icons (x=8..133, y=100..127)
  *                               with two rings: p5/pw = percent 0..100, s5/sw = up to 4 chars (NUL padded) of reset text.
  *                               show=0 (or ttl expiry) brings the stock icons back via a page redraw
@@ -31,6 +37,7 @@
 #include <stdint.h>
 #include "fw113.h"
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 
 #define FW_FILL  ((void (*)(unsigned, int, int, int, int))(FW113_FILLRECT | 1)) /* fillrect(colour,x0,y0,x1,y1) */
@@ -73,7 +80,7 @@ void ui_tick(void);                                       /* lighting patch (cus
 
 /* The flasher resets the chip without clearing SRAM, so a state block from the PREVIOUS firmware can survive and look
  * valid. Bump LAYOUT whenever struct S changes: a stale block then fails the magic check and is re-initialised. */
-#define LAYOUT 6
+#define LAYOUT 7
 #define MAGIC (0x5AC0FF00u | LAYOUT)
 #define TEXT_X 4
 #define TEXT_Y 81
@@ -98,6 +105,9 @@ static volatile struct {
     u8 uact, uttl, up5, upw, udirty, urestore;            /* usage rings */
     char us5[5], usw[5];
     u8 host, hrestore, sv_page, sv_sel;                   /* host page: active, page change pending, page to return to */
+    u8 mdraw;                                             /* main loop is talking to the display (fast path must wait) */
+    u16 fdrop, fbad;                                      /* fast path: dropped (not host page / display busy), malformed */
+    u32 fok;                                              /* fast path: packets drawn */
 } *const S = (void *)0x20002e00;
 _Static_assert(sizeof *S <= 0xE0, "state must stay below TICKS");
 static volatile u32 *const TICKS = (void *)0x20002ee0;   /* SysTick count; only differences matter */
@@ -167,7 +177,7 @@ void input_hook(void) {
 int cmd_hook(int cmd, int val) {
     if (cmd < 0x90 || cmd > 0x99) return FW_CMD(cmd, val);
     volatile u8 *p = PKT;
-    if (cmd == 0x93) { p[8] = 'P'; p[9] = 'A'; p[10] = 'T'; p[11] = 5; p[12] = 1; return 1; }   /* bit0: host page */
+    if (cmd == 0x93) { p[8] = 'P'; p[9] = 'A'; p[10] = 'T'; p[11] = 5; p[12] = 3; return 1; }   /* bit0 host page, bit1 fast path */
     if (cmd == 0x98) {                                   /* diagnostics */
         if (S->magic != MAGIC) return 0;
         u32 w[14]; unsigned n = 0;
@@ -178,6 +188,9 @@ int cmd_hook(int cmd, int val) {
             w[n++] = (u32)PAGE | (u32)BLIT_IDLE << 8 | (u32)S->mode << 16 | (u32)S->speed << 24;
             w[n++] = (u32)S->dtext | (u32)S->dbar << 8 | (u32)S->px << 16 | (u32)S->shown << 24;
             w[n++] = S->bad; w[n++] = S->last_pos;
+        } else if (p[2] == 2) {
+            w[n++] = S->fok; w[n++] = (u32)S->fdrop | (u32)S->fbad << 16;
+            w[n++] = (u32)S->host | (u32)S->mode << 8 | (u32)PAGE << 16 | (u32)S->mdraw << 24;
         } else {
             for (; n < 8; n++) w[n] = S->cnt[n];
         }
@@ -249,13 +262,16 @@ int cmd_hook(int cmd, int val) {
     if (cmd == 0x90) {
         unsigned x1 = p[4], y1 = p[5];
         if (x1 > 239 || y1 > 134 || x0 > x1 || y0 > y1 || !wait_idle()) return 0;
-        FW_FILL((p[6] << 8) | p[7], x0, y0, x1, y1);
+        unsigned c = (p[6] << 8) | p[7];                  /* read before drawing: the interrupt may reuse the buffer */
+        S->mdraw = 1; FW_FILL(c, x0, y0, x1, y1); S->mdraw = 0;
         return 1;
     }
     unsigned n = p[4];                                   /* cmd == 0x91 */
     if (n == 0 || n > 28 || x0 + n > 240 || y0 > 134 || !wait_idle()) return 0;
+    S->mdraw = 1;
     FW_WIN(x0, y0, x0 + n - 1, y0);
     for (unsigned i = 0; i < n; i++) { FW_DATA(p[5 + 2 * i]); FW_DATA(p[6 + 2 * i]); }
+    S->mdraw = 0;
     return 1;
 }
 
@@ -335,6 +351,41 @@ static void render_block(unsigned x0, unsigned pct, const char *lab, const volat
             spi(c >> 8); spi(c & 0xFF);
         }
     TFT_CS_HI = 0x100;
+}
+
+/* ---- fast path: drawn in the USB interrupt (like 'RGBD'), only while the host owns the screen ----
+ * On the host page nothing else talks to the display: the stock renderer is off, blits are dropped, the overlay and rings are
+ * off in mode 1. The main loop's own 04 90 / 04 91 set mdraw; a DMA blit still in flight shows in BLIT_IDLE. In those cases the
+ * packet is dropped and counted (04 98 2), never half drawn. Cost per packet: <= 848 SPI bytes (bitmap) or 58 (row). */
+int scr_rx(volatile u8 *base) {
+    volatile u8 *p = base + 0x14;
+    if (p[0] != 'S' || p[1] != 'C') return 0;
+    if (S->magic != MAGIC) return 1;
+    if (!S->host || S->mdraw || BLIT_IDLE != 1) { S->fdrop++; return 1; }
+    unsigned op = p[2], x = p[3], y = p[4];
+    if (op == 1) {
+        unsigned n = p[5];
+        if (n == 0 || n > 29 || x + n > 240 || y > 134) { S->fbad++; return 1; }
+        FW_WIN(x, y, x + n - 1, y);
+        TFT_CS_LO = 0x100;
+        for (unsigned i = 0; i < 2 * n; i++) spi(p[6 + i]);
+        TFT_CS_HI = 0x100;
+    } else if (op == 2) {
+        unsigned w = p[5], h = p[6], fg = p[7] << 8 | p[8], bg = p[9] << 8 | p[10];
+        if (w == 0 || h == 0 || x + w > 240 || y + h > 135 || w * h > 424) { S->fbad++; return 1; }
+        FW_WIN(x, y, x + w - 1, y + h - 1);
+        TFT_CS_LO = 0x100;
+        unsigned k = 0, total = w * h, byte = 0;
+        for (; k < total; k++) {
+            if (!(k & 7)) byte = p[11 + (k >> 3)];
+            unsigned c = byte & 1 ? fg : bg;
+            byte >>= 1;
+            spi(c >> 8); spi(c & 0xFF);
+        }
+        TFT_CS_HI = 0x100;
+    } else { S->fbad++; return 1; }
+    S->fok++;
+    return 1;
 }
 
 static void fast_tick(void) {

@@ -148,7 +148,8 @@ def main():
     if light:
         sources += [(SRC / "custom.c", CFLAGS), (SRC / "stub.S", [])]
     if screen:
-        sources += [(SRC / "screen.c", SCREEN_CFLAGS + (["-DCHAIN_LIGHT"] if light else []))]   # input_hook -> ui_tick
+        chain = ["-DCHAIN_LIGHT"] if light else []            # input_hook -> ui_tick, srx_stub -> rx_stub
+        sources += [(SRC / "screen.c", SCREEN_CFLAGS + chain), (SRC / "scr_stub.S", chain)]
     macros = None
     if a.macros:
         sys.path.insert(0, str(SRC))
@@ -184,7 +185,8 @@ def main():
         P.retarget(0x4BC0, 0x592A, sym["uart_hook"], "light:uart")
         if stock[0x1A28:0x1A2C].hex() != "34490122":
             sys.exit("lighting: unexpected code at 0x1A28")
-        P.write(0x1A28, bl(0x1A28, sym["rx_stub"]), "light:rx_stub")
+        # merged: the screen fast path (srx_stub) sees the USB packet first and hands everything else to rx_stub
+        P.write(0x1A28, bl(0x1A28, sym["srx_stub" if screen else "rx_stub"]), "light:rx_stub" + (" via screen:fast" if screen else ""))
         if macros:
             P.retarget(0x333A, 0x2D5C, sym["fn_hook"], "light:fn_hook")
 
@@ -202,6 +204,9 @@ def main():
         P.retarget(0x920, 0xF1A2, sym["ui_hook"], "screen:ui")
         if not light:
             P.retarget(0x91C, 0x10746, sym["input_hook"], "screen:input")
+            if stock[0x1A28:0x1A2C].hex() != "34490122":
+                sys.exit("screen: unexpected code at 0x1A28")
+            P.write(0x1A28, bl(0x1A28, sym["srx_stub"]), "screen:fast")
         P.retarget(0x8CCE, 0x93C, sym["tick_hook"], "screen:tick")
 
     img = bytes(P.img)

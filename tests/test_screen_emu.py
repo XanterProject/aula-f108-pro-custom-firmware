@@ -101,7 +101,7 @@ check("19 stock commands behave identically via hook", not bad, bad)
 # --- blit hook modes, observing what reaches the ORIGINAL blit (0x7b82)
 def blit(mode_ram, args):
     return run(PATCHED, BLIT_HOOK, args[:4], ram={**ram0, **mode_ram}, stack_args=(args[4],), watch=(0x7B82,), limit=50)
-magic = list(struct.pack("<I", 0x5AC0FF06))   # LAYOUT 6 (host page fields added)
+magic = list(struct.pack("<I", 0x5AC0FF07))   # LAYOUT 7 (host page + fast path fields)
 r = blit({}, (0, 0, 240, 135, 0x330100))
 check("no magic => pass-through", r["watch"] and r["watch"][0][1] == [0, 0, 240, 135] and r["watch"][0][2] == 0x330100, r["watch"][:1])
 r = blit({STATE: magic + [1, 0]}, (0, 0, 240, 135, 0x330100))
