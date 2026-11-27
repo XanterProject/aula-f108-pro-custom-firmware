@@ -1,0 +1,15 @@
+# vendor binaries and anything derived from them: never commit
+vendor/
+upstream/
+*.exe
+*.zip
+*.bin
+*.hex
+*.elf
+*.o
+dist/
+_build/
+private/
+__pycache__/
+*.pyc
+toolchain/
