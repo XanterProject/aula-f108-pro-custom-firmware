@@ -73,7 +73,7 @@ UI events already queued (clock digits, icons, GIF frames) are still rendered by
 later: drop/flush the stock UI queue on entering page 0x20, or redraw the menu once more after the queue drains. Low priority.
 The cut letter "E" seen once in an emulator run is probably the same race (a stale draw over the title); not seen on hardware yet.
 
-## #4 - merged build with the host page (fix for the mode 1 limitation above) - READY, not flashed yet
+## #4 - merged build with the host page (fix for the mode 1 limitation above) - FLASHED 2026-11-28, all checks pass
 
 - Change (ours, in `firmware/src/screen.c`; wire protocol unchanged): `04 92 1` now moves the UI to an own page 0x21 (like the
   lighting menu uses 0x20). On that page the stock renderer 0xF1A2 is not called and its queue (0x20000204, write/read at +2/+3) is
@@ -98,4 +98,31 @@ The cut letter "E" seen once in an emulator run is probably the same race (a sta
 - Hardware check plan: (1) on the clock page `aula_text.py "MERGED 1.13"` -> clean full-screen text, no ticking seconds;
   (2) `--release` -> clock page fully repainted, no leftovers; (3) take over again, turn the knob -> clock page back;
   (4) take over from the GIF page, release -> GIF page back; (5) lighting quick check (gradient, SIDE LIGHT menu).
-- Result: (to fill in)
+- Result (2026-11-28, flashed by the user; probe flags 0x1 = build #4; the user watched every labelled test):
+  (1) clock page, text takeover: page 0x21 / mode 1, stays there (checked again after 12 s); no date, battery or ticking seconds.
+      With upstream `aula_text.py` the tops of the letters were still cut and a dash + dot appeared at the very top: a HOST bug, see
+      below. Re-sent with a strict sender (waits for data[3] = 1 on every packet): letters complete, no marks.
+  (2) `04 92 0`: back to page 1, mode 0, clock page fully repainted, no leftovers.
+  (3) takeover again, one knob click: clock page back (not the menu, not the GIF), page 1 / mode 0.
+  (4) from the GIF page (0xC): takeover -> 0x21, `04 92 0` -> 0xC, GIF plays again.
+  (5) lighting: arrow gradient, SIDE LIGHT menu (value changes apply), back to the clock: all OK.
+
+### Host-side finding: never send the next feature report before the previous one is processed
+
+The firmware handles a feature report in the main loop. The USB ISR stores every SET_REPORT into the same buffer (0x20001354), so a
+packet sent while the main loop is still busy overwrites the previous one, and the reply status (1) is then written into byte 3 of
+the NEW packet. Measured on hardware: a full-screen `04 90` clear takes 55..63 polls of 2 ms (110..130 ms); every other `04 91` row
+packet is done by the first poll. Upstream `aula_text.py` (`aula_timesync.xfer`, non-strict) accepts the unprocessed echo as success
+and keeps sending every ~4 ms, so the first ~25 packets after the clear (the top rows of the text) are lost, and one of them lands with
+byte 3 (= y) overwritten by 1: that is the dash + dot at y=1. This explains the "cut tops" in the #3 test too (there the clock digits
+cut the text in addition). Rule for any host: after each command poll GET_FEATURE until data[3] is 1
+(ack) or 0xFF (nack), only then send the next one. Not a firmware bug; possible firmware hardening later (ack only after copying the
+packet, or a busy flag), low priority.
+
+### Observation: occasional 5 s SetFeature timeout (to investigate)
+
+During the strict sends `HidD_SetFeature` twice failed with error 121 (semaphore timeout, ~5 s) in a row of ~350 packets (once at
+packet 273 = a `04 91` row); a retry then succeeded and the keyboard state was fine. The strict sender issues the next SET_REPORT right
+after the previous GET_FEATURE with no gap. Looks like the "rare 5-second hang" also seen with the stock live-lighting protocol (fixed there by a ~1 ms gap
+after the "ready" reply), not specific to #4, but not proven: compare with a small gap (0.5..1 ms) and on stock/Muji before
+concluding.
